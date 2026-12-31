@@ -1,0 +1,139 @@
+# KQL Queries & Threat Hunting Reference
+
+**Kusto Query Language (KQL)** is a read-only query language used to analyze telemetry across **Azure Data Explorer**, **Microsoft Sentinel**, and **Microsoft Defender XDR**. Structurally, it mirrors data-flow pipelines more than SQL—relying heavily on the pipe operator (`|`) to pass filtered datasets from stage to stage.
+
+---
+
+## Core Security Tables
+
+| Table | Primary Domain | Common Use Cases |
+| :--- | :--- | :--- |
+| `SecurityEvent` | Windows Security (Sentinel) | Classic Windows auditing (`4624`, `4625`, `1102`) |
+| `WindowsEvent` | Azure Monitor Event Channels | High-volume Windows event ingestion |
+| `SigninLogs` | Microsoft Entra ID | Interactive/non-interactive sign-ins, MFA & conditional access review |
+| `AuditLogs` | Microsoft Entra ID | Directory changes, role assignments, policy edits |
+| `DeviceLogonEvents` | Defender XDR (Endpoint) | Host logon sessions and authentication context |
+| `DeviceProcessEvents` | Defender XDR (Endpoint) | Process creation, command lines, parent/child chains |
+| `DeviceNetworkEvents` | Defender XDR (Endpoint) | Outbound/inbound connections, ports, external IPs |
+| `DeviceFileEvents` | Defender XDR (Endpoint) | File reads, writes, creations, and deletions |
+
+---
+
+## Core Operators
+
+- `where` — Filters rows based on boolean conditions.
+- `project` — Selects, renames, and orders output columns.
+- `summarize` — Aggregates rows using `count()`, `dcount()`, `min()`, `max()`, etc.
+- `bin` — Buckets timestamps or numeric values into fixed intervals.
+- `order by` — Sorts output ascending (`asc`) or descending (`desc`).
+- `join` — Correlates two tables/datasets on one or more shared keys.
+- `extend` — Adds a calculated column while preserving existing columns.
+- `let` — Binds a scalar, tabular expression, or dynamic list to a variable.
+
+---
+
+## Investigation Workflow & Query Hygiene
+
+1. **Filter by time first:** Narrow the time window as early as possible to reduce scan cost and latency.
+2. **Scope to specific events:** Target exact `EventID` values or action types before enriching context.
+3. **Project only needed fields:** Keep outputs readable for triage notes and escalation tickets.
+4. **Build incrementally:** Validate each stage of the pipeline before layering joins or correlations.
+5. **Document intent:** Comment *why* thresholds, exclusions, or time windows were chosen.
+
+---
+
+## Queries
+
+### 1. Recent Windows Security Events (Baseline Triage)
+```kql
+// Purpose: Pull a bounded snapshot of recent Windows security events for initial triage.
+SecurityEvent
+| where TimeGenerated > ago(1h)
+| project TimeGenerated, Computer, EventID, Activity, Account, IpAddress, LogonTypeName
+| order by TimeGenerated desc
+| take 100
+```
+
+### 2. Failed Logins (Event ID 4625)
+```kql
+// Purpose: Surface failed authentication attempts over the last 24 hours.
+SecurityEvent
+| where TimeGenerated > ago(24h)
+| where EventID == 4625
+| project TimeGenerated, Computer, Account, IpAddress, LogonTypeName, FailureReason, SubStatus
+| order by TimeGenerated desc
+```
+
+### 3. Successful Logins (Event ID 4624)
+```kql
+// Purpose: Review successful logons and authentication packages for pivot/validation.
+SecurityEvent
+| where TimeGenerated > ago(24h)
+| where EventID == 4624
+| project TimeGenerated, Computer, Account, IpAddress, LogonTypeName, AuthenticationPackageName
+| order by TimeGenerated desc
+```
+
+### 4. Brute-Force Followed by Successful Login (Credential Stuffing / Compromise Lead)
+```kql
+// Purpose: Identify accounts with >=5 failures followed by a success from the same host/IP within 30 minutes.
+// Tuning note: Adjust threshold (5) and window (30m) to reduce noise from shared NAT/VPN egress.
+let Failures =
+    SecurityEvent
+    | where TimeGenerated > ago(24h)
+    | where EventID == 4625
+    | summarize
+        FailedAttempts = count(),
+        FirstFailure = min(TimeGenerated),
+        LastFailure = max(TimeGenerated)
+      by Account, IpAddress, Computer;
+let Successes =
+    SecurityEvent
+    | where TimeGenerated > ago(24h)
+    | where EventID == 4624
+    | summarize FirstSuccess = min(TimeGenerated)
+      by Account, IpAddress, Computer;
+Failures
+| where FailedAttempts >= 5
+| join kind=inner Successes on Account, IpAddress, Computer
+| where FirstSuccess between (LastFailure .. (LastFailure + 30m))
+| project Account, IpAddress, Computer, FailedAttempts, FirstFailure, LastFailure, FirstSuccess
+| order by FailedAttempts desc
+```
+
+### 5. PowerShell & PowerShell 7 Executions
+```kql
+// Purpose: Track interactive or scripted PowerShell usage across endpoints.
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where FileName in~ ("powershell.exe", "pwsh.exe")
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessFileName
+| order by Timestamp desc
+```
+
+### 6. Living-off-the-Land Reconnaissance Commands
+```kql
+// Purpose: Hunt for common discovery/enumeration commands in process command lines.
+let SearchTerms = dynamic([
+    "whoami",
+    "net user",
+    "net localgroup",
+    "ipconfig",
+    "systeminfo"
+]);
+DeviceProcessEvents
+| where Timestamp > ago(24h)
+| where ProcessCommandLine has_any (SearchTerms)
+| project Timestamp, DeviceName, AccountName, FileName, ProcessCommandLine, InitiatingProcessFileName
+| order by Timestamp desc
+```
+
+### 7. Windows Audit Log Cleared (Event ID 1102)
+```kql
+// Purpose: High-severity check for Security log tampering/clearing over a 30-day lookback.
+SecurityEvent
+| where TimeGenerated > ago(30d)
+| where EventID == 1102
+| project TimeGenerated, Computer, Account, SubjectAccount, Activity
+| order by TimeGenerated desc
+```
