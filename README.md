@@ -36,7 +36,7 @@ Pivoting from regulated banking, fraud support, and IT help desk operations into
 4. **PowerShell Automation & Hardening Scripts**
    - Scripts for AD provisioning/reporting (`manage-ad.ps1`), Windows posture checks (`audit-windows-hardening.ps1`), and Security log reviews.
   
-  
+<img src="https://github.com/ChrisDoesCyber/Azure-Security-Labs/blob/main/Lab-Picture.jpeg" alt="Lab">
 
 ---
 
